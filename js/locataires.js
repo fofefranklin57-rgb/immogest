@@ -488,6 +488,23 @@ window.IG.locataires = (function() {
           var appt = (document.getElementById('wz-appt') || {}).value || '';
           if (!immId) { toast(t('Immeuble obligatoire'), 'red'); return; }
           if (!appt.trim()) { toast(t('Numéro de local obligatoire'), 'red'); return; }
+          // Bloquant, pas seulement affiché : un local déjà occupé ne doit
+          // jamais recevoir un DEUXIÈME locataire complet. Le cas s'est
+          // produit en réel — un « 1C » occupé de longue date avec un
+          // historique de versements a reçu une seconde fiche neuve, avec
+          // une entrée du jour et zéro paiement. Les deux fiches coexistant
+          // sous le même local, seule l'une des deux s'affichait ensuite :
+          // l'historique réel de versements semblait avoir disparu, le score
+          // de fiabilité retombait à 0, et un mois déjà réglé redevenait dû.
+          var occupePar = _cache.find(function(l) {
+            return l.immeuble_id == immId && String(l.appt || '').toUpperCase() === appt.trim().toUpperCase() &&
+              l.statut !== 'libre' && l.id != _data.id;
+          });
+          if (occupePar) {
+            toast(t('Ce local est déjà occupé par') + ' ' + occupePar.nom + ' — ' +
+              t('modifiez sa fiche existante au lieu d\'en créer une nouvelle.'), 'red');
+            return;
+          }
           _data.immeuble_id = parseInt(immId);
           _data.appt = appt.trim();
           _data.type_local = (document.getElementById('wz-type') || {}).value || 'appartement';

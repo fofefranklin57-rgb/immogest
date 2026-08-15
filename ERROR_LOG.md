@@ -1034,3 +1034,38 @@ doublon si deux sections étaient enregistrées en concurrence AVANT que la 1èr
   neutre pour autant — `{ ...loc }` le fait survivre silencieusement à
   chaque sauvegarde. Quand un formulaire est LE moyen de faire basculer un
   état (ici vacant → occupé), l'état doit basculer avec lui, explicitement.
+
+---
+
+## 2026-08-15 — Un local occupé pouvait recevoir un DEUXIÈME locataire complet
+
+### `js/locataires.js` — l'avertissement de doublon n'était que visuel, jamais bloquant
+
+- **Symptôme** : MAMI KEITA NKOUME Ange Fabiola (local 1C, Teukeu Makepe),
+  locataire de longue date avec un historique de versements réel (paiement du
+  28/07/2026 notamment), s'est retrouvée avec une fiche affichant
+  `Date d'entrée : 01/08/2026`, `Score fiabilité : 0/100 — À risque`,
+  `Solde dû : 120 000 FCFA`, et un historique vide (Jan–Juil « Hors bail »).
+  Le module de paiement proposait de répartir un nouveau versement à partir
+  d'août 2026 — comme si elle venait d'emménager.
+- **Cause** : le local 1C avait déjà une fiche occupée avec un vrai historique.
+  Le formulaire « + Nouveau » affiche bien un avertissement quand on saisit
+  un local déjà occupé (`_checkLocalOccupe`, déclenché au `onblur` du champ),
+  mais ce n'était qu'un texte rouge affiché — **rien n'empêchait de continuer**.
+  Une seconde fiche complète a été créée pour le même local, avec sa propre
+  date d'entrée (aujourd'hui) et aucun versement lié. Les paiements réels de
+  l'ancienne fiche restent enregistrés, mais sous un autre `locataire_id` :
+  invisibles depuis la nouvelle fiche affichée par défaut.
+- **Solution** : la vérification devient bloquante. À l'étape 2 de l'assistant
+  de création, si le local choisi est déjà occupé par un AUTRE locataire
+  (`statut !== 'libre'`), le bouton « Suivant » refuse d'avancer et invite à
+  modifier la fiche existante plutôt que d'en créer une nouvelle.
+- **Pour ce cas précis** : les deux fiches « 1C » doivent être identifiées et
+  fusionnées à la main — reporter l'historique de versements de l'ancienne
+  fiche (l'entrée réelle, les règlements passés) sur celle qui reste active,
+  puis supprimer le doublon. Un correctif de code ne peut pas reconstituer
+  des données déjà séparées en base.
+- **À retenir** : un avertissement qu'on peut ignorer n'est pas une protection.
+  Quand une action peut casser l'intégrité des données (ici : scinder
+  l'historique d'un locataire en deux fiches), elle doit être bloquée, pas
+  simplement signalée.
