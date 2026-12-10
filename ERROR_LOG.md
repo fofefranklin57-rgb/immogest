@@ -1069,3 +1069,20 @@ doublon si deux sections étaient enregistrées en concurrence AVANT que la 1èr
   Quand une action peut casser l'intégrité des données (ici : scinder
   l'historique d'un locataire en deux fiches), elle doit être bloquée, pas
   simplement signalée.
+
+## 2026-12-10 — Rapport mensuel : « Dernier paiement » n'affichait qu'un mois de loyer
+
+### `js/rapports.js` — on lisait la dernière ligne DB au lieu du versement réel
+
+- **Symptôme** : dans la colonne « Dernier paiement » du rapport mensuel
+  (Teukeu Makepe), MAMI KEITA affichait `08/08/2026 — 120 000 FCFA` alors
+  qu'elle est « à jour jusqu'en mai 2027 » : son versement couvrait plusieurs
+  mois. Seuls les versements saisis en une ligne (FONTEM, 1 000 000) étaient justes.
+- **Cause** : la DB éclate un paiement multi-mois en une ligne par mois
+  (note « [1/3] »…). Le rapport prenait la dernière ligne triée par date,
+  soit le montant d'un seul mois.
+- **Solution** : recomposer les versements avec `IG.paiements.grouperVersements`
+  (le regroupement locataire + date + type déjà utilisé par l'écran des
+  encaissements) et afficher le montant total du groupe le plus récent.
+- **À retenir** : un montant de « versement » ne se lit jamais sur une ligne
+  `paiements` isolée ; toujours passer par `grouperVersements`.

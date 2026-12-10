@@ -257,7 +257,17 @@ window.IG.rapports = (function() {
                (p.type || 'loyer') !== 'caution' && p.date_paiement;
       }).sort(function(a, b) { return new Date(a.date_paiement) - new Date(b.date_paiement); });
 
-      var dernierPay = lPaysAll.length ? lPaysAll[lPaysAll.length - 1] : null;
+      // La DB éclate un versement multi-mois en une ligne par mois : prendre
+      // la dernière ligne n'affichait qu'un mois de loyer. On recompose le
+      // versement réel (même regroupement que l'écran des encaissements).
+      var dernierPay = null;
+      if (lPaysAll.length) {
+        var _grp = window.IG.paiements && window.IG.paiements.grouperVersements
+          ? window.IG.paiements.grouperVersements(lPaysAll) : [];
+        dernierPay = _grp.length
+          ? { date_paiement: _grp[0].date, montant: _grp[0].montant }
+          : lPaysAll[lPaysAll.length - 1];
+      }
       var dernierStr = dernierPay
         ? '<strong>' + _fmtD(dernierPay.date_paiement) + '</strong>' +
           '<br><span style="color:' + C_GRIS + '">' + fmt(dernierPay.montant) + '</span>'
