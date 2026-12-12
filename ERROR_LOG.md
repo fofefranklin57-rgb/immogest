@@ -1086,3 +1086,40 @@ doublon si deux sections étaient enregistrées en concurrence AVANT que la 1èr
   encaissements) et afficher le montant total du groupe le plus récent.
 - **À retenir** : un montant de « versement » ne se lit jamais sur une ligne
   `paiements` isolée ; toujours passer par `grouperVersements`.
+
+## 2026-12-12 — Mots de passe en SHA-256 sans sel : le hash valait mot de passe
+
+### `workers/notif-cron.js` + `js/auth.js` — hachage côté client, comparé tel quel par le Worker
+
+- **Symptôme** : (audit sécurité juillet 2026, confirmé au check-up du 12/12)
+  `tenants.password_hash` et `users_app.password` contenaient `SHA-256(mdp)`
+  sans sel. Le client envoyait ce hash et le Worker le comparait par `===` :
+  quiconque lisait la base pouvait se connecter avec le hash (pass-the-hash).
+  Ces valeurs ont été lisibles publiquement plusieurs semaines avant V020.
+  En plus, `/login`, `/login-tenant`, `/login-portal`, `/join` renvoyaient la
+  ligne `tenants` complète (avec `password_hash`) et `/login-user` le `user` complet.
+- **Cause** : le hachage était fait dans le navigateur ; le serveur ne dérivait
+  rien, donc la valeur stockée était exactement le secret à présenter.
+- **Solution** :
+  - Le client envoie le mot de passe brut (`password`, `currentPassword`,
+    `newPassword`) en HTTPS ; plus aucun hachage dans `js/auth.js`.
+  - Le Worker dérive avec PBKDF2-SHA256, 100 000 itérations (plafond Web Crypto
+    des Workers), sel aléatoire 16 octets par utilisateur, stocké
+    `pbkdf2$100000$<sel b64url>$<hash b64url>` (colonnes TEXT : pas de migration).
+  - Migration à la volée : à la connexion, une valeur ancienne (SHA-256 hex,
+    code d'invitation à 6 caractères ou PIN en clair) est vérifiée par l'ancien
+    chemin à partir du mot de passe brut, puis réécrite en PBKDF2 (PATCH
+    conditionné sur l'ancienne valeur). Le compte admin `users_app` qui porte
+    le même SHA-256 que son tenant est réécrit en même temps.
+  - Un corps contenant `passwordHash` sans `password` (ancien JS en cache) est
+    refusé (426 « rechargez la page ») : accepter le hash rouvrirait la faille.
+  - Les réponses de connexion passent par `_noSecrets()` (retire
+    `password`, `password_hash`, `pin`). Rate limit ajouté sur `/login-user`
+    et `/change-password`. Les nouveaux codes portail sont stockés en PBKDF2.
+  - `sw.js` → v57 pour que les navigateurs prennent le nouveau `auth.js`.
+- **Reste à faire** : les SHA-256 fuités de mots de passe faibles sont
+  cassables hors ligne ; les comptes qui ne se reconnectent pas gardent leur
+  ancienne valeur en base. Inciter les utilisateurs à changer de mot de passe.
+- **À retenir** : ne jamais hacher un mot de passe côté client pour le comparer
+  tel quel côté serveur. La dérivation lente et salée se fait sur le serveur,
+  et une valeur stockée ne doit jamais suffire à se connecter.

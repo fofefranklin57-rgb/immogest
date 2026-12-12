@@ -56,6 +56,8 @@ window.IG.auth = (function() {
           SESSION = null;
           return null;
         }
+        // Anciennes sessions : retirer un éventuel hash de mot de passe stocké en clair
+        if (s._pwdHash !== undefined) { delete s._pwdHash; localStorage.setItem(STORAGE_KEY, JSON.stringify(s)); }
         SESSION = s;
         return s;
       }
@@ -71,20 +73,16 @@ window.IG.auth = (function() {
     localStorage.setItem('SESSION', JSON.stringify(s));
   }
 
-  // ── SHA-256 ───────────────────────────────────────────────────
-  async function _hash(str) {
-    var buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
-    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2,'0')).join('');
-  }
+  // Le mot de passe part en clair (HTTPS) : seul le Worker le dérive (PBKDF2 salé).
+  // Ne jamais le hacher ici, un hash calculé côté client vaudrait mot de passe.
 
   // ── Inscription ───────────────────────────────────────────────
   async function register(nom, telephone, password, nomCabinet) {
-    var passwordHash = await _hash(password);
     var wUrl = window.IG.config.workerUrl;
     var res = await fetch(wUrl + '/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ nom, telephone, passwordHash, nomCabinet })
+      body: JSON.stringify({ nom, telephone, password, nomCabinet })
     });
     var data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Erreur inscription');
@@ -93,12 +91,11 @@ window.IG.auth = (function() {
 
   // ── Connexion propriétaire ────────────────────────────────────
   async function login(telephone, password) {
-    var passwordHash = await _hash(password);
     var wUrl = window.IG.config.workerUrl;
     var res = await fetch(wUrl + '/login-tenant', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ telephone, passwordHash })
+      body: JSON.stringify({ telephone, password })
     });
     var data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Connexion échouée');
@@ -131,12 +128,11 @@ window.IG.auth = (function() {
   // ── Connexion utilisateur (PIN / mot de passe) ────────────────
   async function loginUser(userId, password, isPin) {
     if (!SESSION) throw new Error('Pas de session tenant active');
-    var hash = isPin ? password : await _hash(password);
     var wUrl = window.IG.config.workerUrl;
     var res = await fetch(wUrl + '/login-user', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, passwordHash: hash, tenantId: SESSION.tenantId })
+      body: JSON.stringify({ userId, password, tenantId: SESSION.tenantId })
     });
     var data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Connexion échouée');
@@ -153,12 +149,11 @@ window.IG.auth = (function() {
 
   // ── Connexion unifiée — tous rôles par téléphone ─────────────
   async function loginUnified(telephone, password) {
-    var passwordHash = await _hash(password);
     var wUrl = window.IG.config.workerUrl;
     var res = await fetch(wUrl + '/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ telephone, passwordHash })
+      body: JSON.stringify({ telephone, password })
     });
     var data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Identifiants incorrects');
@@ -186,12 +181,11 @@ window.IG.auth = (function() {
 
   // ── Connexion locataire / bailleur (téléphone + mot de passe) ─
   async function loginPortal(telephone, password) {
-    var passwordHash = await _hash(password);
     var wUrl = window.IG.config.workerUrl;
     var res = await fetch(wUrl + '/login-portal', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ telephone, passwordHash })
+      body: JSON.stringify({ telephone, password })
     });
     var data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Identifiants incorrects');
@@ -220,12 +214,11 @@ window.IG.auth = (function() {
 
   // ── Rejoindre un espace avec code d'invitation ───────────────
   async function join(code, nom, password) {
-    var passwordHash = await _hash(password);
     var wUrl = window.IG.config.workerUrl;
     var res = await fetch(wUrl + '/join', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, nom, passwordHash })
+      body: JSON.stringify({ code, nom, password })
     });
     var data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Code invalide ou expiré');
@@ -258,8 +251,6 @@ window.IG.auth = (function() {
   // ── Changer le mot de passe de l'utilisateur connecté ─────────
   async function changePassword(currentPassword, newPassword) {
     if (!SESSION || !SESSION.tenantId || !SESSION.sessionToken) throw new Error('Session invalide');
-    var currentPasswordHash = await _hash(currentPassword);
-    var newPasswordHash = await _hash(newPassword);
     var wUrl = window.IG.config.workerUrl;
     var res = await fetch(wUrl + '/change-password', {
       method: 'POST',
@@ -267,8 +258,8 @@ window.IG.auth = (function() {
       body: JSON.stringify({
         tenantId: SESSION.tenantId,
         sessionToken: SESSION.sessionToken,
-        currentPasswordHash,
-        newPasswordHash
+        currentPassword,
+        newPassword
       })
     });
     var data = await res.json();

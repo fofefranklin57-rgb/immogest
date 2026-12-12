@@ -15,6 +15,74 @@ async function _sha256(str) {
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2,'0')).join('');
 }
 
+// ── Mots de passe : PBKDF2-SHA256 salé, format `pbkdf2$iter$sel$hash` ──
+// Le client envoie le mot de passe brut (HTTPS) ; seul le serveur dérive.
+// 100 000 = plafond d'itérations PBKDF2 accepté par le Web Crypto des Workers.
+const PBKDF2_ITER = 100000;
+const PWD_MAX_LEN = 256;
+
+async function _pbkdf2(password, salt, iterations) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  return crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256);
+}
+
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await _pbkdf2(password, salt, PBKDF2_ITER);
+  return 'pbkdf2$' + PBKDF2_ITER + '$' + _b64url(salt.buffer) + '$' + _b64url(hash);
+}
+
+function _safeEqual(a, b) {
+  a = String(a); b = String(b);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+// Vérifie `password` contre la valeur stockée. `rehash` = la valeur stockée est
+// dans un format ancien (SHA-256 sans sel, code à 6 caractères ou PIN en clair)
+// et doit être réécrite en PBKDF2 maintenant que le mot de passe est prouvé.
+async function verifyPassword(password, stored) {
+  if (typeof password !== 'string' || !password || !stored) return { ok: false, rehash: false };
+  stored = String(stored);
+  if (stored.startsWith('pbkdf2$')) {
+    const [, iterStr, saltB64, hashB64] = stored.split('$');
+    const iter = parseInt(iterStr, 10);
+    if (!(iter > 0 && iter <= PBKDF2_ITER) || !saltB64 || !hashB64) return { ok: false, rehash: false };
+    const salt = Uint8Array.from(_fromB64url(saltB64), c => c.charCodeAt(0));
+    const hash = _b64url(await _pbkdf2(password, salt, iter));
+    const ok = _safeEqual(hash, hashB64);
+    return { ok, rehash: ok && iter < PBKDF2_ITER };
+  }
+  // Ancien format : SHA-256 hex sans sel (calculé autrefois par le client).
+  if (/^[0-9a-f]{64}$/i.test(stored)) {
+    const ok = _safeEqual(await _sha256(password), stored.toLowerCase());
+    return { ok, rehash: ok };
+  }
+  // Ancien format : code d'invitation à 6 caractères ou PIN stocké en clair.
+  const ok = _safeEqual(password, stored);
+  return { ok, rehash: ok };
+}
+
+// Lit le mot de passe brut d'un corps de requête. Les anciens clients (JS en cache)
+// envoient `passwordHash` : on le refuse, sinon le hash fuité resterait un mot de passe.
+function _readPassword(body, field = 'password') {
+  const v = body ? body[field] : undefined;
+  if (typeof v === 'string' && v && v.length <= PWD_MAX_LEN) return { password: v };
+  const legacy = field === 'password' ? 'passwordHash' : field + 'Hash';
+  if (body && body[legacy] && !v) return { error: 'Application mise à jour : rechargez la page puis reconnectez-vous.', status: 426 };
+  return { error: null };
+}
+
+// Ne jamais renvoyer au client une valeur de mot de passe stockée.
+function _noSecrets(row) {
+  if (!row || typeof row !== 'object') return row;
+  const { password, password_hash, pin, ...rest } = row;
+  return rest;
+}
+
 function _telDigits(telephone) {
   return String(telephone || '').replace(/\D/g, '');
 }
@@ -394,6 +462,28 @@ export default {
       } catch(_) {}
     }
 
+    // Migration à la volée : réécrit en PBKDF2 une valeur de mot de passe ancienne
+    // (SHA-256 sans sel / code / PIN). Conditionné sur l'ancienne valeur pour ne
+    // pas écraser un changement concurrent. Un échec n'empêche jamais la connexion.
+    async function _rehashUser(user, password, newHash) {
+      const old = user && (user.password || user.password_hash);
+      if (!user || !user.id || !old || String(old).startsWith('pbkdf2$')) return;
+      try {
+        newHash = newHash || await hashPassword(password);
+        const col = user.password ? 'password' : 'password_hash';
+        await sbFetch('users_app', '?id=eq.' + encodeURIComponent(user.id) + '&' + col + '=eq.' + encodeURIComponent(old), 'PATCH', { [col]: newHash });
+      } catch(_) {}
+    }
+    async function _rehashTenant(tenant, adminUser, password) {
+      try {
+        const newHash = await hashPassword(password);
+        await sbFetch('tenants', '?id=eq.' + encodeURIComponent(tenant.id) + '&password_hash=eq.' + encodeURIComponent(tenant.password_hash), 'PATCH', { password_hash: newHash });
+        // Le compte admin porte la même valeur héritée : on la remplace aussi
+        // (même mot de passe), pour ne plus laisser de SHA-256 fuité en base.
+        if (adminUser && adminUser.password && adminUser.password === tenant.password_hash) await _rehashUser(adminUser, password, newHash);
+      } catch(_) {}
+    }
+
     const BASE_URL  = 'https://immogest1.fofefranklin57.workers.dev';
     const MKT_URL   = 'https://immogest-34w.pages.dev/marketplace.html';
     const APP_URL   = 'https://immogest-34w.pages.dev/';
@@ -538,12 +628,17 @@ ${_footer()}</body></html>`;
       if (path === '/register' && request.method === 'POST') {
         if (_rateLimit(clientIp, 'register', 5, 3600000))
           return json({ error: 'Trop de tentatives. Réessayez dans 1 heure.' }, 429);
-        const { nom, telephone, passwordHash, nomCabinet } = await request.json();
-        if (!nom || !telephone || !passwordHash) return json({ error: 'Champs manquants' }, 400);
+        const regBody = await request.json();
+        const { nom, telephone, nomCabinet } = regBody;
+        const regPwd = _readPassword(regBody);
+        if (regPwd.status) return json({ error: regPwd.error }, regPwd.status);
+        if (!nom || !telephone || !regPwd.password) return json({ error: 'Champs manquants' }, 400);
+        if (regPwd.password.length < 6) return json({ error: 'Mot de passe trop court (6 caractères minimum)' }, 400);
+        const newHash = await hashPassword(regPwd.password);
 
         const trialExpire = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
         const res = await sbFetch('tenants', '', 'POST', {
-          nom, telephone, password_hash: passwordHash,
+          nom, telephone, password_hash: newHash,
           nom_cabinet: nomCabinet || '', mode: 'entreprise',
           plan: 'starter', plan_expire: trialExpire
         });
@@ -559,7 +654,7 @@ ${_footer()}</body></html>`;
         const adminId = 'u_' + crypto.randomUUID().replace(/-/g,'').substring(0,10);
         await sbFetch('users_app', '', 'POST', {
           id: adminId, tenant_id: tenant.id, role: 'admin',
-          nom, password: passwordHash, immeubles: [], actif: true
+          nom, password: newHash, immeubles: [], actif: true
         });
 
         // Tenter locale_profiles (table optionnelle)
@@ -574,18 +669,23 @@ ${_footer()}</body></html>`;
       if (path === '/login-tenant' && request.method === 'POST') {
         if (_rateLimit(clientIp, 'login', 8, 900000))
           return json({ error: 'Trop de tentatives. Réessayez dans 15 minutes.' }, 429);
-        const { telephone, passwordHash } = await request.json();
-        if (!telephone || !passwordHash) return json({ error: 'Champs manquants' }, 400);
+        const ltBody = await request.json();
+        const { telephone } = ltBody;
+        const ltPwd = _readPassword(ltBody);
+        if (ltPwd.status) return json({ error: ltPwd.error }, ltPwd.status);
+        if (!telephone || !ltPwd.password) return json({ error: 'Champs manquants' }, 400);
         const res = await sbFetch('tenants', '?telephone=eq.' + encodeURIComponent(telephone) + '&select=*');
         const tenants = res.ok ? await res.json() : [];
         if (!tenants.length) return json({ error: 'Compte introuvable' }, 404);
         const tenant = tenants[0];
-        if (tenant.password_hash !== passwordHash) return json({ error: 'Mot de passe incorrect' }, 401);
+        const ltCheck = await verifyPassword(ltPwd.password, tenant.password_hash);
+        if (!ltCheck.ok) return json({ error: 'Mot de passe incorrect' }, 401);
 
         // Charger user admin
         const uRes = await sbFetch('users_app', '?tenant_id=eq.' + tenant.id + '&role=eq.admin&select=*&limit=1');
         const users = uRes.ok ? await uRes.json() : [];
         const adminUser = users[0] || { id: 'admin_' + tenant.id, role: 'admin', nom: tenant.nom };
+        if (ltCheck.rehash) await _rehashTenant(tenant, adminUser, ltPwd.password);
 
         // Trial automatique 30j pour comptes sans plan payant
         let planFinal = tenant.plan || 'gratuit';
@@ -607,40 +707,49 @@ ${_footer()}</body></html>`;
         await logEvent(tenant.id, 'info', 'tenant.login', 'Connexion', { telephone });
         return json({
           success: true,
-          tenant: { ...tenant, plan: planFinal, plan_expire: planExpireFinal },
+          tenant: { ..._noSecrets(tenant), plan: planFinal, plan_expire: planExpireFinal },
           userId: adminUser.id,
           role: adminUser.role,
-          user: adminUser,
+          user: _noSecrets(adminUser),
           sessionToken
         });
       }
 
       // ── /login-user ───────────────────────────────────────────
       if (path === '/login-user' && request.method === 'POST') {
-        const { userId, passwordHash, tenantId } = await request.json();
-        if (!userId || !tenantId) return json({ error: 'Champs manquants' }, 400);
+        if (_rateLimit(clientIp, 'login-user', 8, 900000))
+          return json({ error: 'Trop de tentatives. Réessayez dans 15 minutes.' }, 429);
+        const luBody = await request.json();
+        const { userId, tenantId } = luBody;
+        const luPwd = _readPassword(luBody);
+        if (luPwd.status) return json({ error: luPwd.error }, luPwd.status);
+        if (!userId || !tenantId || !luPwd.password) return json({ error: 'Champs manquants' }, 400);
 
-        const res = await sbFetch('users_app', '?id=eq.' + encodeURIComponent(userId) + '&tenant_id=eq.' + tenantId + '&select=*');
+        const res = await sbFetch('users_app', '?id=eq.' + encodeURIComponent(userId) + '&tenant_id=eq.' + encodeURIComponent(tenantId) + '&select=*');
         const users = res.ok ? await res.json() : [];
         if (!users.length) return json({ error: 'Utilisateur introuvable' }, 404);
         const user = users[0];
         if (user.actif === false) return json({ error: 'Compte désactivé' }, 403);
-        const storedPwd = user.password || user.password_hash || '';
-        if (storedPwd !== passwordHash) return json({ error: 'Mot de passe incorrect' }, 401);
+        const luCheck = await verifyPassword(luPwd.password, user.password || user.password_hash);
+        if (!luCheck.ok) return json({ error: 'Mot de passe incorrect' }, 401);
+        if (luCheck.rehash) await _rehashUser(user, luPwd.password);
         const sessionToken = await makeToken(tenantId, user.id, user.role, {
           immeubles: user.immeubles_assignes || user.immeubles || [],
           locataireId: user.locataire_id || null,
           immeubleId: user.immeuble_id || null
         });
-        return json({ success: true, user, sessionToken });
+        return json({ success: true, user: _noSecrets(user), sessionToken });
       }
 
       // ── /login-portal — connexion locataire / bailleur ────────
       if (path === '/login-portal' && request.method === 'POST') {
         if (_rateLimit(clientIp, 'login-portal', 8, 900000))
           return json({ error: 'Trop de tentatives. Réessayez dans 15 minutes.' }, 429);
-        const { telephone, passwordHash } = await request.json();
-        if (!telephone || !passwordHash) return json({ error: 'Téléphone et mot de passe requis' }, 400);
+        const lpBody = await request.json();
+        const { telephone } = lpBody;
+        const lpPwd = _readPassword(lpBody);
+        if (lpPwd.status) return json({ error: lpPwd.error }, lpPwd.status);
+        if (!telephone || !lpPwd.password) return json({ error: 'Téléphone et mot de passe requis' }, 400);
 
         const telFilter = _telFilter(telephone);
         const uRes = await sbFetch('users_app', '?' + telFilter + '&actif=eq.true&select=*');
@@ -649,13 +758,12 @@ ${_footer()}</body></html>`;
         if (!portal) return json({ error: 'Aucun compte locataire ou bailleur trouvé pour ce numéro' }, 404);
         if (portal.actif === false) return json({ error: 'Compte désactivé' }, 403);
 
-        const storedPwd = portal.password || '';
-        const fallback = storedPwd.length === 6 ? await _sha256(storedPwd) : null;
-        if (storedPwd !== passwordHash && fallback !== passwordHash) return json({ error: 'Mot de passe incorrect' }, 401);
-        if (storedPwd.length === 6) await sbFetch('users_app', '?id=eq.' + portal.id, 'PATCH', { password: fallback });
+        const lpCheck = await verifyPassword(lpPwd.password, portal.password);
+        if (!lpCheck.ok) return json({ error: 'Mot de passe incorrect' }, 401);
+        if (lpCheck.rehash) await _rehashUser(portal, lpPwd.password);
 
         const tRes = await sbFetch('tenants', '?id=eq.' + portal.tenant_id + '&select=*');
-        const tenant = (tRes.ok ? await tRes.json() : [])[0] || { id: portal.tenant_id };
+        const tenant = _noSecrets((tRes.ok ? await tRes.json() : [])[0] || { id: portal.tenant_id });
         let locataireId = portal.locataire_id || null;
         let immeubleId = portal.immeuble_id || null;
         if (portal.role === 'locataire' && !locataireId) {
@@ -682,33 +790,37 @@ ${_footer()}</body></html>`;
       if (path === '/login' && request.method === 'POST') {
         if (_rateLimit(clientIp, 'login', 8, 900000))
           return json({ error: 'Trop de tentatives. Réessayez dans 15 minutes.' }, 429);
-        const { telephone, passwordHash } = await request.json();
-        if (!telephone || !passwordHash) return json({ error: 'Téléphone et mot de passe requis' }, 400);
+        const lgBody = await request.json();
+        const { telephone } = lgBody;
+        const lgPwd = _readPassword(lgBody);
+        if (lgPwd.status) return json({ error: lgPwd.error }, lgPwd.status);
+        if (!telephone || !lgPwd.password) return json({ error: 'Téléphone et mot de passe requis' }, 400);
         const telFilter = _telFilter(telephone);
 
         const tRes = await sbFetch('tenants', '?' + telFilter + '&select=*');
         const tenant0 = _pickByTel(tRes.ok ? await tRes.json() : [], telephone);
         if (tenant0) {
           const tenant = tenant0;
-          if (tenant.password_hash !== passwordHash) return json({ error: 'Mot de passe incorrect' }, 401);
+          const tCheck = await verifyPassword(lgPwd.password, tenant.password_hash);
+          if (!tCheck.ok) return json({ error: 'Mot de passe incorrect' }, 401);
           const uRes = await sbFetch('users_app', '?tenant_id=eq.' + tenant.id + '&role=eq.admin&select=*&limit=1');
           const adminUser = (uRes.ok ? await uRes.json() : [])[0] || { id: 'admin_' + tenant.id, role: 'admin', nom: tenant.nom };
+          if (tCheck.rehash) await _rehashTenant(tenant, adminUser, lgPwd.password);
           const sessionToken = await makeToken(tenant.id, adminUser.id, 'admin');
           await logEvent(tenant.id, 'info', 'tenant.login', 'Connexion', { telephone });
-          return json({ success: true, userId: adminUser.id, role: 'admin', nom: adminUser.nom, tenant, locataireId: null, sessionToken });
+          return json({ success: true, userId: adminUser.id, role: 'admin', nom: adminUser.nom, tenant: _noSecrets(tenant), locataireId: null, sessionToken });
         }
 
         const uRes = await sbFetch('users_app', '?' + telFilter + '&actif=eq.true&select=*');
         const user = _pickByTel(uRes.ok ? await uRes.json() : [], telephone);
         if (!user) return json({ error: 'Aucun compte trouvé pour ce numéro' }, 404);
         if (user.actif === false) return json({ error: 'Compte désactivé' }, 403);
-        const storedPwd = user.password || user.password_hash || '';
-        const fallback = storedPwd.length === 6 ? await _sha256(storedPwd) : null;
-        if (storedPwd !== passwordHash && fallback !== passwordHash) return json({ error: 'Mot de passe incorrect' }, 401);
-        if (storedPwd.length === 6) await sbFetch('users_app', '?id=eq.' + user.id, 'PATCH', { password: fallback });
+        const uCheck = await verifyPassword(lgPwd.password, user.password || user.password_hash);
+        if (!uCheck.ok) return json({ error: 'Mot de passe incorrect' }, 401);
+        if (uCheck.rehash) await _rehashUser(user, lgPwd.password);
 
         const ttRes = await sbFetch('tenants', '?id=eq.' + user.tenant_id + '&select=*');
-        const tenant = (ttRes.ok ? await ttRes.json() : [])[0] || { id: user.tenant_id };
+        const tenant = _noSecrets((ttRes.ok ? await ttRes.json() : [])[0] || { id: user.tenant_id });
         let locataireId = user.locataire_id || null;
         let immeubleId = user.immeuble_id || null;
         if (user.role === 'locataire' && !locataireId) {
@@ -746,7 +858,7 @@ ${_footer()}</body></html>`;
         const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
         const code = Array.from({ length: isPortal ? 6 : 10 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
         if (isPortal) {
-          const codeHash = await _sha256(code);
+          const codeHash = await hashPassword(code);
           const existingRes = telephone
             ? await sbFetch('users_app', '?tenant_id=eq.' + tenantId + '&telephone=eq.' + encodeURIComponent(telephone) + '&role=eq.' + finalRole + '&select=id')
             : null;
@@ -781,8 +893,13 @@ ${_footer()}</body></html>`;
 
       // ── /join ─────────────────────────────────────────────────
       if (path === '/join' && request.method === 'POST') {
-        const { code, nom, password, passwordHash, pin } = await request.json();
-        const res = await sbFetch('invite_codes', '?code=eq.' + code + '&used=eq.false&select=*');
+        const jBody = await request.json();
+        const { code, nom, pin } = jBody;
+        const jPwd = _readPassword(jBody);
+        if (jPwd.status) return json({ error: jPwd.error }, jPwd.status);
+        if (!code || !jPwd.password) return json({ error: 'Code et mot de passe requis' }, 400);
+        if (jPwd.password.length < 6) return json({ error: 'Mot de passe trop court (6 caractères minimum)' }, 400);
+        const res = await sbFetch('invite_codes', '?code=eq.' + encodeURIComponent(code) + '&used=eq.false&select=*');
         const codes = res.ok ? await res.json() : [];
         if (!codes.length) return json({ error: 'Code invalide ou déjà utilisé' }, 404);
         const inv = codes[0];
@@ -790,12 +907,12 @@ ${_footer()}</body></html>`;
         const tenantRes = await sbFetch('tenants', '?id=eq.' + inv.tenant_id + '&select=*');
         const tenants = tenantRes.ok ? await tenantRes.json() : [];
         if (!tenants.length) return json({ error: 'Espace introuvable' }, 404);
-        const tenant = tenants[0];
+        const tenant = _noSecrets(tenants[0]);
 
         const userId = 'u_' + crypto.randomUUID().replace(/-/g,'').substring(0,10);
         await sbFetch('users_app', '', 'POST', {
           id: userId, tenant_id: inv.tenant_id, role: inv.role,
-          nom, password: passwordHash || password || null, pin: pin || null,
+          nom, password: await hashPassword(jPwd.password), pin: pin || null,
           immeubles: inv.immeubles || [], actif: true
         });
         await fetch(sbBase + '/rest/v1/invite_codes?id=eq.' + inv.id, {
@@ -807,11 +924,18 @@ ${_footer()}</body></html>`;
 
       // ── /change-password — chaque utilisateur change son mot de passe ──
       if (path === '/change-password' && request.method === 'POST') {
-        const { tenantId, sessionToken, currentPasswordHash, newPasswordHash } = await request.json();
-        if (!tenantId || !sessionToken || !currentPasswordHash || !newPasswordHash)
+        const cpBody = await request.json();
+        const { tenantId, sessionToken } = cpBody;
+        const curPwd = _readPassword(cpBody, 'currentPassword');
+        const newPwd = _readPassword(cpBody, 'newPassword');
+        if (curPwd.status || newPwd.status) return json({ error: curPwd.error || newPwd.error }, 426);
+        const currentPassword = curPwd.password, newPassword = newPwd.password;
+        if (!tenantId || !sessionToken || !currentPassword || !newPassword)
           return json({ error: 'Champs manquants' }, 400);
         if (!SESSION_SECRET) return json({ error: 'SESSION_SECRET non configuré' }, 500);
-        if (currentPasswordHash === newPasswordHash)
+        if (newPassword.length < 6)
+          return json({ error: 'Mot de passe trop court (6 caractères minimum)' }, 400);
+        if (currentPassword === newPassword)
           return json({ error: 'Le nouveau mot de passe doit être différent' }, 400);
 
         const payload = await _verifyToken(sessionToken, SESSION_SECRET);
@@ -827,22 +951,25 @@ ${_footer()}</body></html>`;
           const uRes = await sbFetch('users_app', '?id=eq.' + encodeURIComponent(userId) + '&tenant_id=eq.' + encodeURIComponent(tenantId) + '&select=id,tenant_id,role,password,password_hash&limit=1');
           const users = uRes.ok ? await uRes.json() : [];
           user = users[0] || null;
-          const storedUserPwd = user ? (user.password || user.password_hash || '') : '';
-          if (storedUserPwd === currentPasswordHash) pwdOk = true;
         }
+        if (_rateLimit(clientIp, 'change-password', 8, 900000))
+          return json({ error: 'Trop de tentatives. Réessayez dans 15 minutes.' }, 429);
 
         if (isAdmin) {
           const tRes = await sbFetch('tenants', '?id=eq.' + encodeURIComponent(tenantId) + '&select=id,password_hash&limit=1');
           const tenants = tRes.ok ? await tRes.json() : [];
           const tenant = tenants[0] || null;
-          if (tenant && tenant.password_hash === currentPasswordHash) pwdOk = true;
+          if (tenant && (await verifyPassword(currentPassword, tenant.password_hash)).ok) pwdOk = true;
+          if (!pwdOk && user && (await verifyPassword(currentPassword, user.password || user.password_hash)).ok) pwdOk = true;
           if (!pwdOk) return json({ error: 'Mot de passe actuel incorrect' }, 401);
-          await sbFetch('tenants', '?id=eq.' + encodeURIComponent(tenantId), 'PATCH', { password_hash: newPasswordHash });
-          if (user) await sbFetch('users_app', '?id=eq.' + encodeURIComponent(user.id), 'PATCH', { password: newPasswordHash });
+          const newHash = await hashPassword(newPassword);
+          await sbFetch('tenants', '?id=eq.' + encodeURIComponent(tenantId), 'PATCH', { password_hash: newHash });
+          if (user) await sbFetch('users_app', '?id=eq.' + encodeURIComponent(user.id), 'PATCH', { password: newHash });
         } else {
           if (!user) return json({ error: 'Utilisateur introuvable' }, 404);
+          if ((await verifyPassword(currentPassword, user.password || user.password_hash)).ok) pwdOk = true;
           if (!pwdOk) return json({ error: 'Mot de passe actuel incorrect' }, 401);
-          await sbFetch('users_app', '?id=eq.' + encodeURIComponent(user.id), 'PATCH', { password: newPasswordHash });
+          await sbFetch('users_app', '?id=eq.' + encodeURIComponent(user.id), 'PATCH', { password: await hashPassword(newPassword) });
         }
 
         await logEvent(tenantId, 'info', 'auth.password_change', 'Mot de passe modifié', { userId, role: payload.role });

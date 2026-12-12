@@ -24,7 +24,7 @@ session.loginAt      NUMBER  Timestamp de connexion
 | id | UUID PK | Identifiant unique du cabinet |
 | nom | TEXT | Nom du fondateur |
 | telephone | TEXT UNIQUE | Téléphone (identifiant de connexion) |
-| password_hash | TEXT | Hash SHA-256 du mot de passe |
+| password_hash | TEXT | `pbkdf2$100000$sel$hash` (PBKDF2-SHA256, dérivé par le Worker). Anciennes valeurs SHA-256 hex réécrites à la connexion |
 | nom_cabinet | TEXT | Nom du cabinet immobilier |
 | mode | TEXT | 'entreprise' (défaut) |
 | plan | TEXT | 'gratuit'|'trial'|'starter'|'pro'|'cabinet' |
