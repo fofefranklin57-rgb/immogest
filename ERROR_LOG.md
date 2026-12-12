@@ -1123,3 +1123,13 @@ doublon si deux sections étaient enregistrées en concurrence AVANT que la 1èr
 - **À retenir** : ne jamais hacher un mot de passe côté client pour le comparer
   tel quel côté serveur. La dérivation lente et salée se fait sur le serveur,
   et une valeur stockée ne doit jamais suffire à se connecter.
+
+### `workers/notif-cron.js` — `/change-password` répondait « Utilisateur introuvable » à tout non-admin
+
+- **Cause** : la route lisait `users_app?select=...,password,password_hash` ; la
+  colonne `password_hash` n'existe pas dans `users_app` → PostgREST renvoie une
+  erreur, `user` restait `null` → 404 pour tout rôle autre qu'admin (l'admin
+  passait par `tenants.password_hash`). Trouvé en testant le correctif PBKDF2.
+- **Solution** : `select=id,tenant_id,role,password`.
+- **À retenir** : un `select` PostgREST sur une colonne inexistante ne l'ignore
+  pas, il fait échouer toute la requête.

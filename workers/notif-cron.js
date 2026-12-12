@@ -948,7 +948,7 @@ ${_footer()}</body></html>`;
         let user = null;
 
         if (userId) {
-          const uRes = await sbFetch('users_app', '?id=eq.' + encodeURIComponent(userId) + '&tenant_id=eq.' + encodeURIComponent(tenantId) + '&select=id,tenant_id,role,password,password_hash&limit=1');
+          const uRes = await sbFetch('users_app', '?id=eq.' + encodeURIComponent(userId) + '&tenant_id=eq.' + encodeURIComponent(tenantId) + '&select=id,tenant_id,role,password&limit=1');
           const users = uRes.ok ? await uRes.json() : [];
           user = users[0] || null;
         }
