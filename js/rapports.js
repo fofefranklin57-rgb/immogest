@@ -1005,46 +1005,111 @@ window.IG.rapports = (function() {
     window.open('https://wa.me/' + (telClean.startsWith('+') ? telClean.slice(1) : telClean) + '?text=' + msg, '_blank');
   }
 
+  // ── Rapport annuel : UN SEUL calcul pour la carte, le détail et
+  // l'impression. Avant, chaque écran avait sa formule et la carte
+  // d'un immeuble n'annonçait pas les mêmes chiffres que son rapport.
+  //
+  // Règles :
+  // - les dates sont des chaînes 'AAAA-MM-JJ' comparées telles quelles
+  //   (pas de Date().toISOString(), qui recule d'un jour en UTC+1) ;
+  // - un versement compte s'il a été encaissé (date_paiement) dans la
+  //   période, comme dans le rapport mensuel ;
+  // - les cautions ne sont PAS des loyers : exclues des versements, de
+  //   la commission et du net bailleur (elles ont leur propre ligne) ;
+  // - le forfait d'honoraires est mensuel par immeuble, comme dans le
+  //   rapport mensuel : la somme des rapports mensuels = l'annuel.
+  function _isoLocal(d) {
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+
+  // Liste des mois 'AAAA-MM' couverts par la période, bornes incluses.
+  function _moisPeriode(deb, fin) {
+    var out = [];
+    var y = parseInt(deb.slice(0, 4), 10), m = parseInt(deb.slice(5, 7), 10);
+    var yF = parseInt(fin.slice(0, 4), 10), mF = parseInt(fin.slice(5, 7), 10);
+    while (y < yF || (y === yF && m <= mF)) {
+      out.push(y + '-' + String(m).padStart(2, '0'));
+      m++; if (m > 12) { m = 1; y++; }
+    }
+    return out;
+  }
+
+  function _loyerEncaisse(p, deb, fin) {
+    var d = String(p.date_paiement || '').slice(0, 10);
+    return !!d && d >= deb && d <= fin && (p.type || 'loyer') !== 'caution';
+  }
+
+  // Répartit `total` entre des lignes au prorata de `poids`, sans perte
+  // d'arrondi : la somme des parts vaut exactement `total`.
+  function _repartir(total, poids) {
+    var somme = poids.reduce(function(s, v) { return s + v; }, 0);
+    if (!somme) return poids.map(function() { return 0; });
+    var parts = poids.map(function(v) { return Math.floor(total * v / somme); });
+    var reste = total - parts.reduce(function(s, v) { return s + v; }, 0);
+    var ordre = poids.map(function(v, i) { return i; })
+      .sort(function(a, b) { return (total * poids[b] / somme - parts[b]) - (total * poids[a] / somme - parts[a]); });
+    for (var k = 0; k < ordre.length && reste > 0; k++) { if (poids[ordre[k]] > 0) { parts[ordre[k]]++; reste--; } }
+    return parts;
+  }
+
+  function _statsAnnuel(im, deb, fin, allLocs, allPays, showCom) {
+    var locs    = allLocs.filter(function(l) { return l.immeuble_id == im.id; });
+    var locsAct = locs.filter(function(l) { return l.statut !== 'libre'; });
+    var pays    = allPays.filter(function(p) {
+      return _loyerEncaisse(p, deb, fin) && locs.some(function(l) { return l.id == p.locataire_id; });
+    });
+    var typeHon = showCom ? (im.type_honoraires || 'aucun') : 'aucun';
+    var valHon  = parseFloat(im.valeur_honoraires) || 0;
+
+    var mois = _moisPeriode(deb, fin).map(function(ym) {
+      var verse = pays.filter(function(p) { return String(p.date_paiement).slice(0, 7) === ym; })
+        .reduce(function(s, p) { return s + (parseFloat(p.montant) || 0); }, 0);
+      var hon = typeHon === 'pourcentage' ? Math.round(verse * valHon / 100)
+              : typeHon === 'forfait' ? valHon : 0;
+      return { ym: ym, verse: verse, hon: hon };
+    });
+    var comGlob = mois.reduce(function(s, x) { return s + x.hon; }, 0);
+
+    var lignes = locs.map(function(l) {
+      var verse = pays.filter(function(p) { return p.locataire_id == l.id; })
+        .reduce(function(s, p) { return s + (parseFloat(p.montant) || 0); }, 0);
+      return { l: l, verse: verse, passif: _duReel(l, allPays), moisD: _moisDusReel(l, allPays) };
+    });
+    var coms = _repartir(comGlob, lignes.map(function(x) { return x.verse; }));
+    lignes.forEach(function(x, i) { x.com = coms[i]; x.remis = x.verse - coms[i]; });
+
+    var totVerse  = lignes.reduce(function(s, x) { return s + x.verse; }, 0);
+    var totPassif = lignes.reduce(function(s, x) { return s + x.passif; }, 0);
+    return {
+      locs: locs, locsAct: locsAct, pays: pays, lignes: lignes, mois: mois,
+      typeHon: typeHon, valHon: valHon, comGlob: comGlob,
+      totVerse: totVerse, totPassif: totPassif,
+      taux: totVerse + totPassif > 0 ? Math.round(totVerse / (totVerse + totPassif) * 100) : 0
+    };
+  }
+
   // ── Rapport annuel — hub avec sélecteur de période libre ─────
   function afficherRapportAnnuel(debParam, finParam) {
     var content = document.getElementById('page-content');
     if (!content) return;
 
     var now  = new Date();
-    var debDef = new Date(now.getFullYear(), 0, 1).toISOString().slice(0,10);
-    var finDef = new Date(now.getFullYear(), 11, 31).toISOString().slice(0,10);
-    var deb  = debParam || debDef;
-    var fin  = finParam || finDef;
-    var debD = new Date(deb);
-    var finD = new Date(fin);
+    var deb  = debParam || (now.getFullYear() + '-01-01');
+    var fin  = finParam || (now.getFullYear() + '-12-31');
 
     var imms = window.IG.immeubles ? window.IG.immeubles.getCache() : [];
     var loc  = window.IG.locataires ? window.IG.locataires.getCache() : [];
     var pay  = window.IG.paiements  ? window.IG.paiements.getCache()  : [];
-
-    function _paysDansPeriode(paiements) {
-      return paiements.filter(function(p) {
-        var pd = new Date(p.date_paiement || (p.annee + '-' + String(p.mois).padStart(2,'0') + '-01'));
-        return pd >= debD && pd <= finD;
-      });
-    }
+    var sess = window.IG.auth ? window.IG.auth.getSession() : {};
+    var showCom = (sess.type_profil || 'gestionnaire') !== 'proprietaire';
 
     var cartes = '';
     imms.forEach(function(im) {
-      var locs    = loc.filter(function(l) { return l.immeuble_id == im.id; });
-      var locsAct = locs.filter(function(l) { return l.statut !== 'libre'; });
-      var paysImm = _paysDansPeriode(pay.filter(function(p) {
-        return locs.some(function(l) { return l.id == p.locataire_id; });
-      }));
-      var totalVerse   = paysImm.reduce(function(s,p) { return s + (parseFloat(p.montant)||0); }, 0);
-      var totalAttendu = locsAct.reduce(function(s,l) { return s + (parseFloat(l.loyer)||0); }, 0) *
-        (function() {
-          var n = 0; var cur = new Date(debD.getFullYear(), debD.getMonth(), 1);
-          while (cur <= finD) { n++; cur = new Date(cur.getFullYear(), cur.getMonth()+1, 1); }
-          return n;
-        })();
-      var taux      = totalAttendu > 0 ? Math.round(totalVerse / totalAttendu * 100) : 0;
-      var passif    = locsAct.reduce(function(s,l) { return s + Math.max(0, (parseFloat(l.loyer)||0) - paysImm.filter(function(p){ return p.locataire_id==l.id; }).reduce(function(ss,p){ return ss+(parseFloat(p.montant)||0); },0)); }, 0);
+      var st         = _statsAnnuel(im, deb, fin, loc, pay, showCom);
+      var locsAct    = st.locsAct;
+      var totalVerse = st.totVerse;
+      var taux       = st.taux;
+      var passif     = st.totPassif;
       var couleur   = im.couleur || '#0E6AAF';
       var tauxColor = taux >= 80 ? '#0f6e56' : taux >= 50 ? '#ba7517' : '#a32d2d';
       var label = deb.slice(0,7) === fin.slice(0,7) ? deb.slice(0,7) : deb.slice(0,7) + ' › ' + fin.slice(0,7);
@@ -1106,7 +1171,7 @@ window.IG.rapports = (function() {
       var d, f;
       if (type === 'an')   { d = n.getFullYear()+'-01-01'; f = n.getFullYear()+'-12-31'; }
       if (type === 'prec') { d = (n.getFullYear()-1)+'-01-01'; f = (n.getFullYear()-1)+'-12-31'; }
-      if (type === '12m')  { var p = new Date(n.getFullYear(), n.getMonth()-11, 1); d = p.toISOString().slice(0,10); f = n.toISOString().slice(0,10); }
+      if (type === '12m')  { var p = new Date(n.getFullYear(), n.getMonth()-11, 1); d = _isoLocal(p); f = _isoLocal(n); }
       afficherRapportAnnuel(d, f);
     };
   }
@@ -1119,8 +1184,6 @@ window.IG.rapports = (function() {
     var now  = new Date();
     var deb  = dateDebut || (now.getFullYear() + '-01-01');
     var fin  = dateFin   || (now.getFullYear() + '-12-31');
-    var debD = new Date(deb);
-    var finD = new Date(fin);
 
     var imms = window.IG.immeubles ? window.IG.immeubles.getCache() : [];
     var allLocs = window.IG.locataires ? window.IG.locataires.getCache() : [];
@@ -1128,25 +1191,13 @@ window.IG.rapports = (function() {
     var im   = imms.find(function(x) { return x.id == iid; });
     if (!im) return;
 
-    var locs = allLocs.filter(function(l) { return l.immeuble_id == iid; });
-    var pays = allPays.filter(function(p) {
-      var pd = new Date(p.date || (p.annee+'-'+String(p.mois).padStart(2,'0')+'-01'));
-      return locs.some(function(l){ return l.id == p.locataire_id; }) && pd >= debD && pd <= finD;
-    });
-
     // ── Résumé cards dans l'app ──────────────────────────────────
-    // Le passif vient de `paiements.montantDu()`, comme partout ailleurs.
-    // L'ancienne formule maison (loyer × mois + champ `arrieres` − versements
-    // de la période) double-comptait la dette : `arrieres` est un solde
-    // d'ouverture figé, déjà réglé en partie par les versements postérieurs.
-    var totVerse = 0, totPassif = 0;
-    var locsAct  = locs.filter(function(l){ return l.statut !== 'libre'; });
-    locsAct.forEach(function(l) {
-      totVerse  += pays.filter(function(p){ return p.locataire_id==l.id; })
-                       .reduce(function(s,p){ return s+(parseFloat(p.montant)||0); },0);
-      totPassif += _duReel(l, allPays);
-    });
-    var tauxR = totVerse+totPassif > 0 ? Math.round(totVerse/(totVerse+totPassif)*100) : 0;
+    // Mêmes chiffres que la carte du hub et que le rapport imprimé
+    // (`_statsAnnuel`). Le passif vient de `paiements.montantDu()`.
+    var sess = window.IG.auth ? window.IG.auth.getSession() : {};
+    var st   = _statsAnnuel(im, deb, fin, allLocs, allPays, (sess.type_profil || 'gestionnaire') !== 'proprietaire');
+    var locsAct  = st.locsAct;
+    var totVerse = st.totVerse, totPassif = st.totPassif, tauxR = st.taux;
     var tauxC = tauxR>=80?'#0f6e56':tauxR>=50?'#ba7517':'#a32d2d';
 
     var label = _fmtD(deb) + ' — ' + _fmtD(fin);
@@ -1181,12 +1232,12 @@ window.IG.rapports = (function() {
       '</tr></thead><tbody>' +
       (function() {
         var rows = ''; var gtVerse = 0, gtPassif = 0;
-        locs.forEach(function(l) {
+        st.lignes.forEach(function(x) {
+          var l      = x.l;
           var loyer  = parseFloat(l.loyer) || 0;
-          var lPays  = pays.filter(function(p){ return p.locataire_id==l.id; });
-          var verse  = lPays.reduce(function(s,p){ return s+(parseFloat(p.montant)||0); },0);
-          var passif = _duReel(l, allPays);
-          var moisDus= _moisDusReel(l, allPays);
+          var verse  = x.verse;
+          var passif = x.passif;
+          var moisDus= x.moisD;
           gtVerse+=verse; gtPassif+=passif;
           var badge = passif<=0
             ? '<span style="background:#e1f5ee;color:#0f6e56;padding:2px 8px;border-radius:99px;font-size:10px;font-weight:500">À jour</span>'
@@ -1227,59 +1278,37 @@ window.IG.rapports = (function() {
     if (!im) return '<p>Immeuble introuvable.</p>';
 
     var deb  = new Date(dateDebut);
-    var fin  = new Date(dateFin);
-    var locs = allLocs.filter(function(l){ return l.immeuble_id == iid; });
-    var pays = allPays.filter(function(p){
-      var pd = new Date(p.date || (p.annee+'-'+String(p.mois).padStart(2,'0')+'-01'));
-      return locs.some(function(l){ return l.id==p.locataire_id; }) && pd>=deb && pd<=fin;
-    });
-
     var nomCab   = session.nomCabinet || session.nom || t('Cabinet') + ' ImmoGest';
     var typePro  = session.type_profil || 'gestionnaire';
     var showCom  = typePro !== 'proprietaire';
+    var st   = _statsAnnuel(im, dateDebut, dateFin, allLocs, allPays, showCom);
     var ville    = im.ville || '';
     var tel      = session.telephone || '';
     var nomImm   = im.nom_immeuble || im.nom || t('Immeuble');
     var bailleur = im.nom_proprio || '';
     var now      = new Date();
 
-    function _moisCouv(l) {
-      var n=0, cur=new Date(deb.getFullYear(),deb.getMonth(),1);
-      var e=l.entree?new Date(l.entree):null;
-      while(cur<=fin){
-        var mf=new Date(cur.getFullYear(),cur.getMonth()+1,0);
-        if(!e||e<=mf) n++;
-        cur=new Date(cur.getFullYear(),cur.getMonth()+1,1);
-      }
-      return n;
-    }
-
     var TH='padding:7px 9px;border:1px solid #2d4a6e;background:#1a2e4a;color:#fff;font-weight:500;font-size:10.5px;white-space:nowrap';
     var TD='padding:6px 9px;border:1px solid #e0e0e0;font-size:10.5px;vertical-align:middle';
     var TDr=TD+';text-align:right';
     var TDc=TD+';text-align:center';
 
-    var totVerse=0, totPassif=0, totCaution=0, totRemis=0;
-    var typeHon=im.type_honoraires||'aucun';
-    var valHon=parseFloat(im.valeur_honoraires)||0;
+    var totVerse=st.totVerse, totPassif=st.totPassif, totCaution=0;
+    var totRemis=st.lignes.reduce(function(s,x){ return s+x.remis; },0);
+    var typeHon=st.typeHon;
+    var valHon=st.valHon;
 
-    var rows = locs.map(function(l,i){
+    var rows = st.lignes.map(function(x,i){
+      var l      = x.l;
       var loyer  = parseFloat(l.loyer)||0;
-      var mc     = _moisCouv(l);
-      var lPays  = pays.filter(function(p){ return p.locataire_id==l.id; });
-      var verse  = lPays.reduce(function(s,p){ return s+(parseFloat(p.montant)||0); },0);
-      var passif = _duReel(l, allPays);
-      var moisD  = _moisDusReel(l, allPays);
+      var verse  = x.verse;
+      var passif = x.passif;
+      var moisD  = x.moisD;
       var caution= parseFloat(l.caution||l.depot_garantie)||0;
-
-      // Commission individuelle sur ce que ce locataire a versé
-      var com = showCom ? (typeHon==='pourcentage'?Math.round(verse*valHon/100):typeHon==='forfait'?valHon:0) : 0;
-      var remis = Math.max(0, verse - com);
-
-      totVerse  += verse;
-      totPassif += passif;
+      // Commission : part de ce locataire dans les honoraires de la
+      // période (répartis au prorata des loyers encaissés).
+      var remis  = x.remis;
       totCaution+= caution;
-      totRemis  += remis;
 
       // Formule versements
       var fullM = loyer>0?Math.floor(verse/loyer):0;
@@ -1326,11 +1355,11 @@ window.IG.rapports = (function() {
       '</tr>';
 
     // Récap financier
-    var comGlob = showCom ? (typeHon==='pourcentage'?Math.round(totVerse*valHon/100):typeHon==='forfait'?valHon*locs.length:0) : 0;
+    var comGlob = st.comGlob;
     var netBailleur = totVerse - comGlob;
     var recapRows =
       '<tr><td style="padding:5px 14px;border:1px solid #e8e8e8;color:#555">Total versements locataires</td><td style="padding:5px 14px;border:1px solid #e8e8e8;text-align:right;font-weight:500">'+fmt(totVerse)+'</td></tr>' +
-      (showCom&&comGlob>0?'<tr style="background:#fafafa"><td style="padding:5px 14px;border:1px solid #e8e8e8;color:#555">Commission cabinet'+(typeHon==='pourcentage'?' ('+valHon+'%)':' (forfait)')+'</td><td style="padding:5px 14px;border:1px solid #e8e8e8;text-align:right;color:#a32d2d;font-weight:500">− '+fmt(comGlob)+'</td></tr>':'') +
+      (showCom&&comGlob>0?'<tr style="background:#fafafa"><td style="padding:5px 14px;border:1px solid #e8e8e8;color:#555">Commission cabinet'+(typeHon==='pourcentage'?' ('+valHon+'%)':' (forfait '+fmt(valHon)+' × '+st.mois.length+' mois)')+'</td><td style="padding:5px 14px;border:1px solid #e8e8e8;text-align:right;color:#a32d2d;font-weight:500">− '+fmt(comGlob)+'</td></tr>':'') +
       '<tr><td style="padding:6px 14px;border:1px solid #e8e8e8;font-weight:500;color:#1a2e4a">Net remis au bailleur</td><td style="padding:6px 14px;border:1px solid #e8e8e8;text-align:right;font-weight:500;color:#1a2e4a">'+fmt(netBailleur)+'</td></tr>' +
       '<tr style="background:#fff6f6"><td style="padding:5px 14px;border:1px solid #e8e8e8;color:#a32d2d">Total passif (arriérés)</td><td style="padding:5px 14px;border:1px solid #e8e8e8;text-align:right;color:#a32d2d;font-weight:500">'+fmt(totPassif)+'</td></tr>' +
       '<tr style="background:#fafafa"><td style="padding:5px 14px;border:1px solid #e8e8e8;color:#555">Total cautions perçues</td><td style="padding:5px 14px;border:1px solid #e8e8e8;text-align:right;font-weight:500">'+fmt(totCaution)+'</td></tr>';
@@ -1386,28 +1415,22 @@ window.IG.rapports = (function() {
     var honorairesCabHtml = '';
     if (showCom && typeHon !== 'aucun') {
       var MOIS_LABELS = ['Jan','Fév','Mar','Avr','Mai','Jun','Jul','Aoû','Sep','Oct','Nov','Déc'];
-      var annee = deb.getFullYear();
       var moisRows = '';
       var totalHon = 0, totalVerseMois = 0;
 
-      for (var m = deb.getMonth(); m <= (fin.getFullYear() > annee ? 11 : fin.getMonth()); m++) {
-        var moisPays = pays.filter(function(p) {
-          var pd = new Date(p.date_paiement || (p.annee+'-'+String(p.mois).padStart(2,'0')+'-01'));
-          return pd.getMonth() === m && pd.getFullYear() === annee;
-        });
-        var verseMois = moisPays.reduce(function(s, p) { return s + (parseFloat(p.montant) || 0); }, 0);
-        var honMois = typeHon === 'pourcentage'
-          ? Math.round(verseMois * valHon / 100)
-          : typeHon === 'forfait' ? valHon * locs.length : 0;
-        totalVerseMois += verseMois;
-        totalHon += honMois;
-        moisRows += '<tr style="background:' + (m % 2 === 0 ? '#fff' : '#fafafa') + '">' +
-          '<td style="' + TD + '">' + MOIS_LABELS[m] + ' ' + annee + '</td>' +
-          '<td style="' + TDr + '">' + fmt(verseMois) + '</td>' +
-          '<td style="' + TDr + ';color:#a32d2d">' + (honMois > 0 ? fmt(honMois) : '—') + '</td>' +
-          '<td style="' + TDr + ';color:#1a2e4a;font-weight:500">' + fmt(Math.max(0, verseMois - honMois)) + '</td>' +
+      // Un mois par ligne sur toute la période, même à cheval sur deux
+      // années (avant : la boucle s'arrêtait en décembre de la 1re année).
+      st.mois.forEach(function(x, k) {
+        var m = parseInt(x.ym.slice(5, 7), 10) - 1;
+        totalVerseMois += x.verse;
+        totalHon += x.hon;
+        moisRows += '<tr style="background:' + (k % 2 === 0 ? '#fff' : '#fafafa') + '">' +
+          '<td style="' + TD + '">' + MOIS_LABELS[m] + ' ' + x.ym.slice(0, 4) + '</td>' +
+          '<td style="' + TDr + '">' + fmt(x.verse) + '</td>' +
+          '<td style="' + TDr + ';color:#a32d2d">' + (x.hon > 0 ? fmt(x.hon) : '—') + '</td>' +
+          '<td style="' + TDr + ';color:#1a2e4a;font-weight:500">' + fmt(x.verse - x.hon) + '</td>' +
         '</tr>';
-      }
+      });
 
       honorairesCabHtml =
         '<div style="padding:8px 18px 0">' +
@@ -1426,7 +1449,7 @@ window.IG.rapports = (function() {
             '<td style="padding:6px 9px;border:1px solid #2d4a6e">TOTAL ANNUEL</td>' +
             '<td style="padding:6px 9px;border:1px solid #2d4a6e;text-align:right">' + fmt(totalVerseMois) + '</td>' +
             '<td style="padding:6px 9px;border:1px solid #2d4a6e;text-align:right;color:#f1948a">' + fmt(totalHon) + '</td>' +
-            '<td style="padding:6px 9px;border:1px solid #2d4a6e;text-align:right;color:#7ecba0">' + fmt(Math.max(0, totalVerseMois - totalHon)) + '</td>' +
+            '<td style="padding:6px 9px;border:1px solid #2d4a6e;text-align:right;color:#7ecba0">' + fmt(totalVerseMois - totalHon) + '</td>' +
           '</tr></tfoot>' +
         '</table></div>';
     }
