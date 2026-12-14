@@ -1052,6 +1052,43 @@ window.IG.rapports = (function() {
     return parts;
   }
 
+  // ── Dette d'un locataire à une DATE donnée ──────────────────────
+  // Le rapport d'une période close (ex. année 2025) doit montrer ce qui
+  // était dû au 31/12/2025, pas la dette d'aujourd'hui. On rejoue la même
+  // fiche de suivi que partout ailleurs, mais :
+  //   - seuls les versements encaissés au plus tard à la date comptent ;
+  //   - seuls les mois jusqu'au mois de la date sont considérés échus.
+  // Si la date est aujourd'hui ou plus tard, c'est la dette actuelle
+  // (montantDu / calculerRetard), à l'identique des autres écrans.
+  function _detteALaDate(loc, allPays, dateArret) {
+    var auj = _isoLocal(new Date());
+    var P = window.IG.paiements;
+    if (!loc || loc.statut === 'libre') return { du: 0, mois: 0 };
+    if (!dateArret || dateArret >= auj || !loc.entree || !P || !P.calculerFiche)
+      return { du: _duReel(loc, allPays), mois: _moisDusReel(loc, allPays) };
+    if (String(loc.entree).slice(0, 10) > dateArret) return { du: 0, mois: 0 };   // pas encore locataire
+
+    var paysAvant = allPays.filter(function(p) {
+      return p.locataire_id == loc.id && p.date_paiement && String(p.date_paiement).slice(0, 10) <= dateArret;
+    });
+    var ymArret = dateArret.slice(0, 7);
+    var echus = P.calculerFiche(loc, paysAvant).filter(function(lg) {
+      return !lg.horsBail && (lg.annee + '-' + String(lg.mois).padStart(2, '0')) <= ymArret;
+    });
+    var du    = echus.reduce(function(s, lg) { return s + (lg.reste || 0); }, 0);
+    var mois  = echus.filter(function(lg) { return !lg.solde; }).length;
+    var payes = echus.filter(function(lg) { return lg.solde; }).length;
+    var loyer = parseFloat(loc.loyer) || 0;
+    // Même reprise de dette que paiements.montantDu() / relances.calculerRetard()
+    if (loc.suivi_depuis) {
+      du += parseFloat(loc.solde_reporte) || 0;
+    } else {
+      du   += Math.max(0, (parseFloat(loc.arrieres) || 0) - payes * loyer);
+      mois += Math.max(0, (parseInt(loc.mois_arrieres) || 0) - payes);
+    }
+    return { du: Math.max(0, du), mois: mois };
+  }
+
   function _statsAnnuel(im, deb, fin, allLocs, allPays, showCom) {
     var locs    = allLocs.filter(function(l) { return l.immeuble_id == im.id; });
     var locsAct = locs.filter(function(l) { return l.statut !== 'libre'; });
@@ -1073,14 +1110,17 @@ window.IG.rapports = (function() {
     var lignes = locs.map(function(l) {
       var verse = pays.filter(function(p) { return p.locataire_id == l.id; })
         .reduce(function(s, p) { return s + (parseFloat(p.montant) || 0); }, 0);
-      return { l: l, verse: verse, passif: _duReel(l, allPays), moisD: _moisDusReel(l, allPays) };
+      var dette = _detteALaDate(l, allPays, fin);
+      return { l: l, verse: verse, passif: dette.du, moisD: dette.mois };
     });
     var coms = _repartir(comGlob, lignes.map(function(x) { return x.verse; }));
     lignes.forEach(function(x, i) { x.com = coms[i]; x.remis = x.verse - coms[i]; });
 
     var totVerse  = lignes.reduce(function(s, x) { return s + x.verse; }, 0);
     var totPassif = lignes.reduce(function(s, x) { return s + x.passif; }, 0);
+    var auj = _isoLocal(new Date());
     return {
+      dateArret: fin < auj ? fin : auj,   // date à laquelle le passif est arrêté
       locs: locs, locsAct: locsAct, pays: pays, lignes: lignes, mois: mois,
       typeHon: typeHon, valHon: valHon, comGlob: comGlob,
       totVerse: totVerse, totPassif: totPassif,
@@ -1129,7 +1169,7 @@ window.IG.rapports = (function() {
         '<div style="background:var(--bg2);border-radius:8px;padding:8px"><div style="font-size:10px;color:var(--text3)">Encaissé</div><div style="font-size:13px;font-weight:700;color:var(--green)">' + fmt(totalVerse) + '</div></div>' +
         '<div style="background:var(--bg2);border-radius:8px;padding:8px"><div style="font-size:10px;color:var(--text3)">Recouvrement</div><div style="font-size:18px;font-weight:700;color:' + tauxColor + '">' + taux + '%</div></div>' +
         '<div style="background:var(--bg2);border-radius:8px;padding:8px"><div style="font-size:10px;color:var(--text3)">Locataires</div><div style="font-size:18px;font-weight:700">' + locsAct.length + '</div></div>' +
-        '<div style="background:var(--bg2);border-radius:8px;padding:8px"><div style="font-size:10px;color:var(--text3)">Passif</div><div style="font-size:13px;font-weight:700;color:var(--red)">' + fmt(passif) + '</div></div>' +
+        '<div style="background:var(--bg2);border-radius:8px;padding:8px"><div style="font-size:10px;color:var(--text3)">Passif au ' + _fmtD(st.dateArret) + '</div><div style="font-size:13px;font-weight:700;color:var(--red)">' + fmt(passif) + '</div></div>' +
         '</div>' +
         '<span style="font-size:10px;background:var(--accent-bg,#e8f4fd);color:var(--accent);padding:3px 8px;border-radius:99px;font-weight:600">📄 Ouvrir le rapport</span>' +
         '</div>';
@@ -1212,7 +1252,7 @@ window.IG.rapports = (function() {
       '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px">' +
       '<div class="card" style="text-align:center"><div style="font-size:10px;color:var(--text3)">Locataires</div><div style="font-size:20px;font-weight:700">' + locsAct.length + '</div></div>' +
       '<div class="card" style="text-align:center"><div style="font-size:10px;color:var(--text3)">Total versé</div><div style="font-size:13px;font-weight:700;color:#1a5276">' + fmt(totVerse) + '</div></div>' +
-      '<div class="card" style="text-align:center"><div style="font-size:10px;color:var(--text3)">Passif</div><div style="font-size:13px;font-weight:700;color:#a32d2d">' + fmt(totPassif) + '</div></div>' +
+      '<div class="card" style="text-align:center"><div style="font-size:10px;color:var(--text3)">Passif au ' + _fmtD(st.dateArret) + '</div><div style="font-size:13px;font-weight:700;color:#a32d2d">' + fmt(totPassif) + '</div></div>' +
       '<div class="card" style="text-align:center"><div style="font-size:10px;color:var(--text3)">Recouvrement</div><div style="font-size:20px;font-weight:700;color:' + tauxC + '">' + tauxR + '%</div></div>' +
       '</div>' +
       '<div id="ig-ad-rapports" style="margin-bottom:12px;text-align:center"></div>' +
@@ -1228,7 +1268,7 @@ window.IG.rapports = (function() {
       '<th style="padding:7px 8px;border:1px solid #2d4a6e;text-align:center;font-weight:500">Loyer/mois</th>' +
       '<th style="padding:7px 8px;border:1px solid #2d4a6e;text-align:center;font-weight:500">Situation</th>' +
       '<th style="padding:7px 8px;border:1px solid #2d4a6e;text-align:left;font-weight:500">Versements</th>' +
-      '<th style="padding:7px 8px;border:1px solid #2d4a6e;text-align:right;font-weight:500">Passif</th>' +
+      '<th style="padding:7px 8px;border:1px solid #2d4a6e;text-align:right;font-weight:500">Passif au ' + _fmtD(st.dateArret) + '</th>' +
       '</tr></thead><tbody>' +
       (function() {
         var rows = ''; var gtVerse = 0, gtPassif = 0;
@@ -1361,7 +1401,7 @@ window.IG.rapports = (function() {
       '<tr><td style="padding:5px 14px;border:1px solid #e8e8e8;color:#555">Total versements locataires</td><td style="padding:5px 14px;border:1px solid #e8e8e8;text-align:right;font-weight:500">'+fmt(totVerse)+'</td></tr>' +
       (showCom&&comGlob>0?'<tr style="background:#fafafa"><td style="padding:5px 14px;border:1px solid #e8e8e8;color:#555">Commission cabinet'+(typeHon==='pourcentage'?' ('+valHon+'%)':' (forfait '+fmt(valHon)+' × '+st.mois.length+' mois)')+'</td><td style="padding:5px 14px;border:1px solid #e8e8e8;text-align:right;color:#a32d2d;font-weight:500">− '+fmt(comGlob)+'</td></tr>':'') +
       '<tr><td style="padding:6px 14px;border:1px solid #e8e8e8;font-weight:500;color:#1a2e4a">Net remis au bailleur</td><td style="padding:6px 14px;border:1px solid #e8e8e8;text-align:right;font-weight:500;color:#1a2e4a">'+fmt(netBailleur)+'</td></tr>' +
-      '<tr style="background:#fff6f6"><td style="padding:5px 14px;border:1px solid #e8e8e8;color:#a32d2d">Total passif (arriérés)</td><td style="padding:5px 14px;border:1px solid #e8e8e8;text-align:right;color:#a32d2d;font-weight:500">'+fmt(totPassif)+'</td></tr>' +
+      '<tr style="background:#fff6f6"><td style="padding:5px 14px;border:1px solid #e8e8e8;color:#a32d2d">Total passif (arriérés) au '+_fmtD(st.dateArret)+'</td><td style="padding:5px 14px;border:1px solid #e8e8e8;text-align:right;color:#a32d2d;font-weight:500">'+fmt(totPassif)+'</td></tr>' +
       '<tr style="background:#fafafa"><td style="padding:5px 14px;border:1px solid #e8e8e8;color:#555">Total cautions perçues</td><td style="padding:5px 14px;border:1px solid #e8e8e8;text-align:right;font-weight:500">'+fmt(totCaution)+'</td></tr>';
 
     // ── Section locaux libres ──────────────────────────────────
@@ -1496,7 +1536,7 @@ window.IG.rapports = (function() {
           '<th style="'+TH+'">' + t('Caution') + '</th>' +
           '<th style="'+TH+';text-align:left;min-width:150px">' + t('Montants versés') + '</th>' +
           (showCom?'<th style="'+TH+'">' + t('Remis bailleur') + '</th>':'') +
-          '<th style="'+TH+'">' + t('Passif') + '</th>' +
+          '<th style="'+TH+'">' + t('Passif') + '<br><span style="font-weight:400;font-size:9px;opacity:.6">' + t('au') + ' ' + _fmtD(st.dateArret) + '</span></th>' +
         '</tr></thead>' +
         '<tbody>'+rows+'</tbody>' +
         '<tfoot>'+totRow+'</tfoot>' +
