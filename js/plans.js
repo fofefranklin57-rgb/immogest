@@ -456,8 +456,6 @@ window.IG.plans = (function() {
     duree = duree || 1;
     var session  = window.IG.auth ? window.IG.auth.getSession() : {};
     var workerUrl = window.IG.config.workerUrl;
-    var ref = 'IMMOGEST-' + (session.tenantId || '').substring(0,8).toUpperCase() + '-' + planId.toUpperCase() + '-D' + duree + '-' + Date.now();
-
     var upg = document.getElementById('ig-upgrade-modal');
     if (upg) upg.remove();
 
@@ -467,19 +465,19 @@ window.IG.plans = (function() {
       var res = await fetch(workerUrl + '/fapshi-init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        // Le prix est calculé et vérifié par le serveur : on n'envoie que le
+        // choix (plan + durée) et la session.
         body: JSON.stringify({
-          amount:   prixTotal,
-          tenantId: session.tenantId || '',
-          planId:   planId,
-          duree:    duree,
-          ref:      ref
+          planId:       planId,
+          duree:        duree,
+          sessionToken: session.sessionToken || ''
         })
       });
       var d = await res.json();
       if (!res.ok) throw new Error(d.error || 'Erreur paiement');
       if (d.link) {
         window.open(d.link, '_blank');
-        _afficherAttentePaiement(d.transId, ref, planId, duree);
+        _afficherAttentePaiement(d.transId, d.ref || '', planId, duree);
       } else {
         throw new Error('Lien de paiement non reçu');
       }
@@ -517,10 +515,6 @@ window.IG.plans = (function() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              planId: planId,
-              ref: ref,
-              duree: duree,
-              tenantId: session2.tenantId || '',
               transId: transId,
               sessionToken: session2.sessionToken || ''
             })

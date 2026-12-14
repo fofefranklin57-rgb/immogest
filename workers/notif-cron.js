@@ -1268,30 +1268,54 @@ ${_footer()}</body></html>`;
         return json({ success: true, result: d });
       }
 
+      // ── Grille tarifaire des abonnements — SOURCE DE VÉRITÉ ──────
+      // Doit rester alignée sur PLANS/REMISES de js/plans.js (affichage).
+      // Le prix n'est JAMAIS accepté depuis le navigateur : c'est ici qu'il
+      // est calculé, puis revérifié contre le montant réellement payé.
+      const PLAN_PRIX    = { starter: 10000, pro: 15000, cabinet: 30000 };
+      const PLAN_REMISES = { 1: 0, 3: 8, 6: 15, 12: 17 };
+      const _prixPlan = (planId, mois) =>
+        Math.round(PLAN_PRIX[planId] * mois * (1 - PLAN_REMISES[mois] / 100));
+      // Référence gravée chez Fapshi (externalId) : plan + durée lisibles
+      // au retour sans faire confiance au client. Accepte aussi l'ancien
+      // format client « IMMOGEST-XXXXXXXX-PLAN-Dn-ts » pour les paiements
+      // lancés avant ce correctif (le montant reste revérifié).
+      const _lireRef = (ref) => {
+        const m = /^IG-(starter|pro|cabinet)-D(1|3|6|12)-\d+$/.exec(ref || '') ||
+                  /^IMMOGEST-[A-Z0-9-]*?-(STARTER|PRO|CABINET)-D(1|3|6|12)-\d+$/.exec(ref || '');
+        return m ? { planId: m[1].toLowerCase(), duree: parseInt(m[2]) } : null;
+      };
+
       // ── /fapshi-init — proxy Fapshi initiate-pay ─────────────
       if (path === '/fapshi-init' && request.method === 'POST') {
-        const { amount, email, tenantId, planId, duree, ref } = await request.json();
+        const { email, planId, duree: dureeBrute, sessionToken } = await request.json().catch(() => ({}));
+        if (!SESSION_SECRET) return json({ error: 'SESSION_SECRET non configuré' }, 500);
+        const payload = sessionToken ? await _verifyToken(sessionToken, SESSION_SECRET) : null;
+        if (!payload || !payload.tenantId) return json({ error: 'Session invalide' }, 401);
+        const duree = parseInt(dureeBrute) || 1;
+        if (!PLAN_PRIX[planId]) return json({ error: 'Plan inconnu' }, 400);
+        if (PLAN_REMISES[duree] === undefined) return json({ error: 'Durée invalide' }, 400);
         const FAPSHI_KEY  = env.FAPSHI_APIKEY;
         const FAPSHI_USER = env.FAPSHI_APIUSER;
         if (!FAPSHI_KEY || !FAPSHI_USER) return json({ error: 'Fapshi non configuré' }, 500);
-        const FAPSHI_BASE = 'https://live.fapshi.com';
-        const dureeLabel  = duree === 1 ? '1 mois' : duree === 12 ? '1 an' : duree + ' mois';
-        const body = {
-          amount,
-          email:       email || 'client@immogest.cm',
-          redirectUrl: 'https://immogest-34w.pages.dev',
-          userId:      tenantId || ref,
-          externalId:  ref,
-          message:     'ImmoGest ' + (planId||'').toUpperCase() + ' — ' + dureeLabel
-        };
-        const res = await fetch(FAPSHI_BASE + '/initiate-pay', {
+        const amount     = _prixPlan(planId, duree);
+        const ref        = 'IG-' + planId + '-D' + duree + '-' + Date.now();
+        const dureeLabel = duree === 1 ? '1 mois' : duree === 12 ? '1 an' : duree + ' mois';
+        const res = await fetch('https://live.fapshi.com/initiate-pay', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', apiuser: FAPSHI_USER, apikey: FAPSHI_KEY },
-          body: JSON.stringify(body)
+          body: JSON.stringify({
+            amount,
+            email:       email || 'client@immogest.cm',
+            redirectUrl: 'https://immogest.afrisaas.com',
+            userId:      payload.tenantId,
+            externalId:  ref,
+            message:     'ImmoGest ' + planId.toUpperCase() + ' — ' + dureeLabel
+          })
         });
-        const d = await res.json();
-        if (!res.ok) return json({ error: d.message || d.error || JSON.stringify(d), fapshiStatus: res.status }, 400);
-        return json({ link: d.link, transId: d.transId });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok) return json({ error: d.message || d.error || 'Erreur Fapshi', fapshiStatus: res.status }, 400);
+        return json({ link: d.link, transId: d.transId, ref, amount });
       }
 
       // ── /fapshi-check — proxy Fapshi payment-status ───────────
@@ -1301,20 +1325,25 @@ ${_footer()}</body></html>`;
         const FAPSHI_KEY  = env.FAPSHI_APIKEY;
         const FAPSHI_USER = env.FAPSHI_APIUSER;
         if (!FAPSHI_KEY || !FAPSHI_USER) return json({ error: 'Fapshi non configuré' }, 500);
-        const res = await fetch('https://live.fapshi.com/payment-status/' + transId, {
+        const res = await fetch('https://live.fapshi.com/payment-status/' + encodeURIComponent(transId), {
           headers: { apiuser: FAPSHI_USER, apikey: FAPSHI_KEY }
         });
-        const d = await res.json();
+        const d = await res.json().catch(() => ({}));
         return json({ status: d.status, transId });
       }
 
       // ── /activate-plan — activer plan après paiement Fapshi ───
+      // Tout ce qui décide du plan est relu chez Fapshi, rien n'est pris
+      // du navigateur : compte payeur (userId), plan + durée (externalId),
+      // montant payé (amount). Chaque transaction ne sert qu'UNE fois
+      // (clé unique dans plan_transactions, table hors /db).
       if (path === '/activate-plan' && request.method === 'POST') {
-        const { planId, ref, duree, tenantId, transId, sessionToken } = await request.json();
-        if (!planId || !tenantId || !transId) return json({ error: 'planId + tenantId + transId requis' }, 400);
+        const { transId, sessionToken } = await request.json().catch(() => ({}));
+        if (!transId) return json({ error: 'transId requis' }, 400);
         if (!SESSION_SECRET) return json({ error: 'SESSION_SECRET non configuré' }, 500);
         const payload = sessionToken ? await _verifyToken(sessionToken, SESSION_SECRET) : null;
-        if (!payload || payload.tenantId !== tenantId) return json({ error: 'Session invalide' }, 401);
+        if (!payload || !payload.tenantId) return json({ error: 'Session invalide' }, 401);
+        const tenantId = payload.tenantId;
         const FAPSHI_KEY  = env.FAPSHI_APIKEY;
         const FAPSHI_USER = env.FAPSHI_APIUSER;
         if (!FAPSHI_KEY || !FAPSHI_USER) return json({ error: 'Fapshi non configuré' }, 500);
@@ -1324,16 +1353,45 @@ ${_footer()}</body></html>`;
         const pay = await chk.json().catch(() => ({}));
         if (!chk.ok) return json({ error: pay.message || pay.error || 'Vérification Fapshi échouée' }, 400);
         if (String(pay.status || '').toUpperCase() !== 'SUCCESSFUL') return json({ error: 'Paiement non confirmé', status: pay.status || 'PENDING' }, 402);
-        const dureeJours  = (duree || 1) === 12 ? 365 : (duree || 1) * 31;
-        const planExpire  = new Date(Date.now() + dureeJours * 86400000).toISOString();
-        const r = await fetch(sbBase + '/rest/v1/tenants?id=eq.' + tenantId, {
+
+        if (String(pay.userId || '') !== String(tenantId))
+          return json({ error: 'Ce paiement n\'appartient pas à ce compte' }, 403);
+        const commande = _lireRef(pay.externalId);
+        if (!commande) return json({ error: 'Référence de paiement inconnue' }, 400);
+        const attendu = _prixPlan(commande.planId, commande.duree);
+        const paye    = Number(pay.amount) || 0;
+        if (paye < attendu) {
+          await logEvent(tenantId, 'warn', 'plan.underpaid', 'Montant insuffisant', { transId, paye, attendu, ref: pay.externalId });
+          return json({ error: 'Montant payé insuffisant pour ce plan (' + paye + ' / ' + attendu + ' FCFA)' }, 402);
+        }
+
+        // Verrou anti-rejeu : l'INSERT échoue (409) si la transaction a déjà servi.
+        const lock = await fetch(sbBase + '/rest/v1/plan_transactions', {
+          method: 'POST',
+          headers: { ...sbHdrs(), 'Prefer': 'return=minimal' },
+          body: JSON.stringify({ trans_id: String(transId), tenant_id: tenantId, plan: commande.planId,
+                                 duree: commande.duree, montant: paye, ref: pay.externalId || null })
+        });
+        if (lock.status === 409) return json({ error: 'Ce paiement a déjà été utilisé pour activer un plan' }, 409);
+        if (!lock.ok) return json({ error: 'Enregistrement du paiement impossible, réessayez' }, 500);
+
+        const dureeJours = commande.duree === 12 ? 365 : commande.duree * 31;
+        const planExpire = new Date(Date.now() + dureeJours * 86400000).toISOString();
+        const r = await fetch(sbBase + '/rest/v1/tenants?id=eq.' + encodeURIComponent(tenantId), {
           method: 'PATCH',
           headers: { ...sbHdrs(), 'Prefer': 'return=minimal' },
-          body: JSON.stringify({ plan: planId, plan_expire: planExpire })
+          body: JSON.stringify({ plan: commande.planId, plan_expire: planExpire })
         });
-        if (!r.ok) return json({ error: 'Mise à jour plan échouée' }, 500);
-        await logEvent(tenantId, 'info', 'plan.activated', 'Plan activé: ' + planId, { ref, duree, transId });
-        return json({ success: true, plan: planId, plan_expire: planExpire });
+        if (!r.ok) {
+          // Libère le verrou pour que le client puisse réessayer avec le même paiement
+          await fetch(sbBase + '/rest/v1/plan_transactions?trans_id=eq.' + encodeURIComponent(String(transId)), {
+            method: 'DELETE', headers: sbHdrs()
+          }).catch(() => {});
+          return json({ error: 'Mise à jour plan échouée' }, 500);
+        }
+        await logEvent(tenantId, 'info', 'plan.activated', 'Plan activé: ' + commande.planId,
+                       { ref: pay.externalId, duree: commande.duree, transId, montant: paye });
+        return json({ success: true, plan: commande.planId, duree: commande.duree, plan_expire: planExpire });
       }
 
       // ── /apply-promo ──────────────────────────────────────────
